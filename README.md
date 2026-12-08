@@ -52,14 +52,15 @@ Every calculator API answers the same endpoints, so the UI builds each calculato
 `generate.py` reads `projects.json` and writes:
 
 - `docker-compose.yml` with the shared services, the UI, and a dev container plus API service per project
-- `.devcontainer/<project>/devcontainer.json` for each project, plus one for the UI
+- `.devcontainer/workspace/devcontainer.json` inside each project repo, so opening that repo joins this stack
+- `.devcontainer/ui/devcontainer.json` here, for working on the UI itself
 - `calculators.json`, the registry the UI uses to reach each API
 
 It checks `projects.json` first (required fields, unique lowercase names) and reports every problem at once. It only uses the Python standard library, so it runs on the host with nothing to install.
 
 ### Multiple Dev Containers
 
-Opening a project's dev container also starts its API, the shared MLflow and the UI. They're all set so closing one VS Code window doesn't stop the containers the other windows are using.
+`docker compose up -d` only starts the shared pieces: MLflow, Postgres and the UI. Projects start when you open them (each project sits behind a compose profile named after it). Opening a project's workspace dev container starts that project and its API, and nothing else. They're all set so closing one VS Code window doesn't stop the containers the other windows are using.
 
 ---
 
@@ -80,28 +81,39 @@ GitHubProjects/
 ```bash
 git clone https://github.com/tomskija/ML-Dev-Workspace.git
 cd ML-Dev-Workspace
-make clone        # clones any project repos (and the UI) that are missing
+python3 scripts/clone_projects.py   # clones any project repos (and the UI) that are missing
 ```
 
-**Open several projects at once in VS Code:**
+**Open as many projects as you want in VS Code:**
 
-1. Open the `ML-Dev-Workspace` folder and run **Dev Containers: Reopen in Container**. Pick a project (e.g. `Production-Prediction-ML (workspace)`).
-2. **File > New Window**, then **Dev Containers: Open Folder in Container...** and choose `ML-Dev-Workspace` again. Pick a different project.
-3. Repeat for as many projects as you want open.
+1. Start the shared stack once:
+   ```bash
+   cd ML-Dev-Workspace
+   docker compose up -d
+   ```
+2. Open a project repo:
+   ```bash
+   cd ../Production-Prediction-ML
+   code .
+   ```
+3. Select **Reopen in Container** and pick `Production-Prediction-ML (ML-Dev-Workspace)`.
+4. Repeat steps 2 and 3 for any other project.
 
-Each window lands in that project's repo at `/workspace`. Open http://localhost:5173 and the projects you have open show up as online.
+Each window lands in that project's repo at `/workspace`. Open http://localhost:5173 and the projects you have open show up as online. Each repo also has a `standalone` option, which runs that repo by itself without the workspace.
 
 **From the terminal:**
 
 ```bash
-make up                       # everything
-make up P="petro weather"     # just these two, with their APIs and the UI
-make ps                       # what's running
-make shell P=weather          # bash inside a project
-make test P=pointcloud        # run a project's pytest suite
-make logs P=weather-api       # follow logs
-make stop P=weather           # stop one project, leave the rest running
-make down                     # stop everything, keep MLflow and Postgres data
+docker compose up -d                                   # MLflow, Postgres and the UI
+docker compose --profile weather up -d                 # also start a project and its API
+docker compose --profile all up -d                     # start every project
+docker compose ps                                      # what's running
+docker compose exec weather bash                       # bash inside a project
+docker compose exec pointcloud pytest tests -v         # run a project's pytest suite
+docker compose logs -f weather-api                     # follow logs
+docker compose stop weather weather-api                # stop one project, leave the rest running
+docker compose --profile all down                      # stop everything, keep MLflow and Postgres data
+docker compose --profile all down -v                   # stop everything and wipe MLflow and Postgres data
 ```
 
 | Service          | URL                         |
@@ -147,8 +159,8 @@ Add an entry to `projects.json`:
 Then:
 
 ```bash
-make clone
-make generate
+python3 scripts/clone_projects.py
+python3 generate.py
 ```
 
 That's it. The new project shows up in `docker-compose.yml`, gets its own dev container, logs to the shared MLflow, and appears as a card in the UI. The repo needs a `Dockerfile` at its root that keeps the container running (`CMD ["sleep", "infinity"]`) and an `api.py` that follows the calculator contract (`/health`, `/schema`, `/calculate`, `/runs/{job_id}/status`, `/jobs/{job_id}/output`), which all of my project repos have.
@@ -157,10 +169,10 @@ That's it. The new project shows up in `docker-compose.yml`, gets its own dev co
 
 | Field | What it does |
 |-------|--------------|
-| `name` | Short name used for the service, the dev container folder and `make ... P=` |
+| `name` | Short name used for the service, the compose profile, and in `docker compose` commands |
 | `label` | Name shown in VS Code and the UI |
 | `repo` | Folder name next to this repo |
-| `git` | Clone URL, used by `make clone` |
+| `git` | Clone URL, used by `scripts/clone_projects.py` |
 | `package` | Python package folder, added to `PYTHONPATH` |
 | `cpus`, `memory` | Resource limits for the container |
 | `uses_postgres` | Wait for the shared Postgres before starting |
@@ -181,25 +193,20 @@ Don't edit `docker-compose.yml`, `calculators.json` or the dev container files b
 ```
 ML-Dev-Workspace/
 ├── .devcontainer/
-│   ├── ppml/devcontainer.json          # Generated, one per project
-│   ├── petro/devcontainer.json
-│   ├── weather/devcontainer.json
-│   ├── pointcloud/devcontainer.json
 │   └── ui/devcontainer.json            # For working on the UI itself
 ├── .github/workflows/ci.yml            # Checks generated files match projects.json, validates compose
 ├── scripts/clone_projects.py           # Clones missing repos
 ├── projects.json                       # The one file you edit
-├── generate.py                         # Builds compose, dev containers and calculators.json
+├── generate.py                         # Builds compose, calculators.json and each repo's workspace dev container
 ├── docker-compose.yml                  # Generated
 ├── calculators.json                    # Generated, mounted into the UI
 ├── Dockerfile.mlflow                   # Shared MLflow server
-└── Makefile                            # up, down, logs, shell, test, generate, clone
 ```
 
 ---
 
 ## Dependencies
 
-Docker Desktop · VS Code Dev Containers · Python 3 (standard library only) · make
+Docker Desktop · VS Code Dev Containers · Python 3 (standard library only)
 
 Each project's own dependencies live in its repo.

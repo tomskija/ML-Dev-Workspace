@@ -1,13 +1,18 @@
 ##########################################################
 """
-Builds docker-compose.yml, one devcontainer per project, and the UI's calculators.json from projects.json.
+Builds docker-compose.yml, the UI's calculators.json, and a workspace devcontainer inside
+each project repo, all from projects.json.
 
 projects.json is the only file you edit by hand. Add a project there, run
     python3 generate.py
-and you get a new service in docker-compose.yml plus .devcontainer/<name>/devcontainer.json.
+and you get a new service in docker-compose.yml plus <repo>/.devcontainer/workspace/devcontainer.json,
+so `code .` in that repo and Reopen in Container joins this stack instead of building its own.
 
     python3 generate.py --check    exit 1 if the generated files are out of date (used in CI)
-    python3 generate.py --services petro weather    compose services to start for those projects (used by make up)
+
+Project services sit behind compose profiles, so `docker compose up -d` only starts the shared
+services (MLflow, Postgres, UI). A project starts when its dev container opens, or with
+`docker compose --profile <name> up -d` (`--profile all` for everything).
 
 Standard library only, so it runs on the host without installing anything.
 """
@@ -104,6 +109,7 @@ def composeText(cfg={}):
                 f"      context: {repo}",
                 "      dockerfile: Dockerfile",
                 f"    container_name: {ws['name']}-{svc}",
+                f"    profiles: [\"{p['name']}\", \"all\"]",
             ]
             if command: b.append(f"    command: {command}")
             b += ["    volumes:", f"      - {repo}:/workspace"]
@@ -154,18 +160,29 @@ def composeText(cfg={}):
 
 
 ##########################################################
+def repoDir(cfg={}, p={}):
+    """Absolute path of a project's repo folder."""
+    return os.path.normpath(join(ROOT, cfg['workspace']['projects_root'], p['repo']))
+
+
+##########################################################
 def devcontainerText(cfg={}, p={}):
-    """One devcontainer per project, all pointing at the same compose stack."""
+    """
+    Devcontainer that lives inside the project repo (.devcontainer/workspace/) and points at this
+    workspace's compose file, so opening the repo joins the shared stack. Only that project, its API
+    and the UI start; MLflow and Postgres come up through depends_on if they aren't already running.
+    """
     ######################################################
     ws = cfg['workspace']
-    run = [p['name'], 'mlflow'] + (['postgres'] if p.get('uses_postgres') else []) + ([f"{p['name']}-api"] if p.get('api') else []) + (['ui'] if ws.get('ui') else [])
+    compose = os.path.relpath(join(ROOT, 'docker-compose.yml'), join(repoDir(cfg, p), '.devcontainer', 'workspace'))
+    run = [p['name']] + ([f"{p['name']}-api"] if p.get('api') else []) + (['ui'] if ws.get('ui') else [])
     ports = {str(ws['mlflow_port']): 'MLflow UI (shared)'}
     for fp in p.get('forward_ports', []): ports[str(fp)] = 'Dev server'
     if p.get('api'): ports[str(p['api'].get('host_port', p['api']['port']))] = 'API'
     if ws.get('ui'): ports[str(ws['ui']['port'])] = 'ML Platform UI'
     dc = {
-        "name": f"{p['label']} (workspace)",
-        "dockerComposeFile": "../../docker-compose.yml",
+        "name": f"{p['label']} (ML-Dev-Workspace)",
+        "dockerComposeFile": compose.replace(os.sep, '/'),
         "service": p['name'],
         "runServices": run,
         "workspaceFolder": "/workspace",
@@ -218,10 +235,16 @@ def uiDevcontainerText(cfg={}):
 
 
 ##########################################################
+def sharedServices(cfg={}):
+    """Services every project leans on: MLflow, Postgres (if any project uses it) and the UI."""
+    return ['mlflow'] + (['postgres'] if any(p.get('uses_postgres') for p in cfg['projects']) else []) + (['ui'] if cfg['workspace'].get('ui') else [])
+
+
+##########################################################
 def servicesFor(cfg={}, names=[]):
-    """Compose services to start for the given project names: the project, its API, and the UI."""
+    """Compose services to start: shared services only when no names are given, otherwise each project plus its API and the UI."""
     ######################################################
-    if not names: return []
+    if not names: return sharedServices(cfg)
     known = {p['name']: p for p in cfg['projects']}
     unknown = [n for n in names if n not in known and n not in ('ui', 'mlflow', 'postgres') and not n.endswith('-api')]
     if unknown: raise ValueError(f"unknown project(s) {unknown}, pick from {list(known)}")
@@ -235,11 +258,13 @@ def servicesFor(cfg={}, names=[]):
 
 ##########################################################
 def plannedFiles(cfg={}):
+    """Files to write. Repo devcontainers are only written for repos that are cloned next to this one."""
     files = {join(ROOT, 'docker-compose.yml'): composeText(cfg), join(ROOT, 'calculators.json'): registryText(cfg)}
     if cfg['workspace'].get('ui'):
         files[join(ROOT, '.devcontainer', 'ui', 'devcontainer.json')] = uiDevcontainerText(cfg)
     for p in cfg['projects']:
-        files[join(ROOT, '.devcontainer', p['name'], 'devcontainer.json')] = devcontainerText(cfg, p)
+        if os.path.isdir(join(repoDir(cfg, p), '.git')):
+            files[join(repoDir(cfg, p), '.devcontainer', 'workspace', 'devcontainer.json')] = devcontainerText(cfg, p)
     return files
 
 
@@ -256,13 +281,13 @@ def main():
     for path, text in files.items():
         current = open(path).read() if os.path.exists(path) else None
         if current == text: continue
-        stale.append(os.path.relpath(path, ROOT))
+        stale.append(os.path.relpath(path, dirname(ROOT)))
         if not check:
             os.makedirs(dirname(path), exist_ok=True)
             with open(path, 'w') as f: f.write(text)
     ######################################################
     # Devcontainer folders for projects that were removed from projects.json
-    names = {p['name'] for p in cfg['projects']} | ({'ui'} if cfg['workspace'].get('ui') else set())
+    names = {'ui'} if cfg['workspace'].get('ui') else set()
     dc_root = join(ROOT, '.devcontainer')
     orphans = [d for d in (os.listdir(dc_root) if os.path.isdir(dc_root) else []) if os.path.isdir(join(dc_root, d)) and d not in names]
     ######################################################
@@ -272,7 +297,7 @@ def main():
         print("Generated files are up to date")
     else:
         print("Updated:\n  " + "\n  ".join(stale) if stale else "Nothing to update")
-    if orphans: print(f"Note: .devcontainer/{', .devcontainer/'.join(orphans)} no longer in projects.json, delete by hand")
+    if orphans: print(f"Note: .devcontainer/{', .devcontainer/'.join(orphans)} in this repo is no longer generated (project devcontainers live in each repo now), delete by hand")
 
 
 ##########################################################
